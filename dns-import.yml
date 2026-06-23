@@ -1,0 +1,70 @@
+trigger: none
+
+pool:
+  name: boa-self-hosted
+
+steps:
+  - task: AzureCLI@2
+    displayName: 'List AKS DNS zone links'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        echo "========== LINKS ON privatelink.eastus2.azmk8s.io =========="
+        az network private-dns link vnet list \
+          -g rg-boa-dns-eus2 \
+          -z privatelink.eastus2.azmk8s.io \
+          --query "[].{name:name, vnet:virtualNetwork.id, state:virtualNetworkLinkState}" \
+          -o table
+
+# trigger: none
+
+# pool:
+#   name: boa-self-hosted
+
+# variables:
+#   serviceConnection: 'sc-boa-platform-tf-manual-wif'
+#   tfBackendResourceGroup: 'rg-boa-bootstrap-eus2'
+#   tfBackendStorageAccount: 'stboatfstate8459'
+#   tfBackendContainer: 'tfstate'
+
+# steps:
+
+#   - task: TerraformInstaller@1
+#     displayName: 'Install Terraform 1.9.8'
+#     inputs:
+#       terraformVersion: '1.9.8'
+
+#   - task: TerraformTaskV4@4
+#     displayName: 'terraform init — dns'
+#     inputs:
+#       provider: 'azurerm'
+#       command: 'init'
+#       workingDirectory: '$(System.DefaultWorkingDirectory)/environments/dns'
+#       backendServiceArm: '$(serviceConnection)'
+#       backendAzureRmResourceGroupName: '$(tfBackendResourceGroup)'
+#       backendAzureRmStorageAccountName: '$(tfBackendStorageAccount)'
+#       backendAzureRmContainerName: '$(tfBackendContainer)'
+#       backendAzureRmKey: 'dns.tfstate'
+
+#   - task: AzureCLI@2
+#     displayName: 'Import AKS DNS zone link into dns state'
+#     inputs:
+#       azureSubscription: sc-boa-platform-tf-manual-wif
+#       scriptType: bash
+#       scriptLocation: inlineScript
+#       addSpnToEnvironment: true
+#       inlineScript: |
+#         cd $(System.DefaultWorkingDirectory)/environments/dns
+
+#         export ARM_USE_OIDC=true
+#         export ARM_OIDC_TOKEN=$idToken
+#         export ARM_CLIENT_ID=$servicePrincipalId
+#         export ARM_TENANT_ID=$tenantId
+#         export ARM_SUBSCRIPTION_ID="cad883ef-38be-4c80-9913-4aaa7aac8d6d"
+
+#         terraform import \
+#           -var-file=terraform.tfvars \
+#           'module.private_dns.azurerm_private_dns_zone_virtual_network_link.links["privatelink.eastus2.azmk8s.io--dev"]' \
+#           '/subscriptions/cad883ef-38be-4c80-9913-4aaa7aac8d6d/resourceGroups/rg-boa-dns-eus2/providers/Microsoft.Network/privateDnsZones/privatelink.eastus2.azmk8s.io/virtualNetworkLinks/link-dev'

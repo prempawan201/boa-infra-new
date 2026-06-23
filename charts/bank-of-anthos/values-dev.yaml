@@ -1,0 +1,10 @@
+# Dev image source
+acrLoginServer: "acrbankofanthos8459.azurecr.io"
+imageTag: "dev"
+
+# Dev runs throwaway in-cluster Postgres (ADR-029)
+inClusterDatabase: true
+
+# Dev Key Vault + its CSI driver identity
+keyvaultName: "kv-boa-dev-8459"
+csiClientId: "114b2f02-ae88-4565-8203-65987120ae36"

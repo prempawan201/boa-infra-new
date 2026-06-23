@@ -1,0 +1,146 @@
+trigger: none
+
+pool:
+  name: boa-self-hosted
+
+variables:
+  AKS_RG: 'rg-boa-workload-dev-eus2'
+  AKS_NAME: 'aks-boa-dev-eus2'
+  ACR_NAME: 'acrbankofanthos8459'
+  IMAGE_NAME: 'test-nginx'
+  IMAGE_TAG: 'smoke'
+
+steps:
+
+  - task: AzureCLI@2
+    displayName: 'Get AKS credentials'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        az aks get-credentials \
+          -g $(AKS_RG) \
+          -n $(AKS_NAME) \
+          --overwrite-existing
+
+        echo "========== NODES =========="
+        kubectl get nodes -o wide -L agentpool
+
+  - task: AzureCLI@2
+    displayName: 'Pull nginx + push to ACR'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        az acr login -n $(ACR_NAME)
+        docker pull nginx:1.27
+        docker tag nginx:1.27 $(ACR_NAME).azurecr.io/$(IMAGE_NAME):$(IMAGE_TAG)
+        docker push $(ACR_NAME).azurecr.io/$(IMAGE_NAME):$(IMAGE_TAG)
+
+        echo "========== ACR REPOSITORY =========="
+        az acr repository show-tags \
+          -n $(ACR_NAME) \
+          --repository $(IMAGE_NAME) \
+          -o table
+
+  - task: AzureCLI@2
+    displayName: 'Deploy smoke-nginx to workload nodes'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        kubectl delete deployment smoke-nginx --ignore-not-found=true
+
+        kubectl apply -f - <<EOF
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: smoke-nginx
+          namespace: default
+        spec:
+          replicas: 2
+          selector:
+            matchLabels:
+              app: smoke-nginx
+          template:
+            metadata:
+              labels:
+                app: smoke-nginx
+            spec:
+              nodeSelector:
+                agentpool: workload
+              containers:
+                - name: nginx
+                  image: $(ACR_NAME).azurecr.io/$(IMAGE_NAME):$(IMAGE_TAG)
+        EOF
+
+        echo "Waiting 30s for pods to schedule..."
+        sleep 30
+
+        echo "========== DEPLOYMENT STATUS =========="
+        kubectl get deployment smoke-nginx
+
+        echo "========== POD STATUS =========="
+        kubectl get pods -l app=smoke-nginx -o wide
+
+  - task: AzureCLI@2
+    displayName: 'Wait for rollout complete'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        kubectl rollout status deployment/smoke-nginx --timeout=180s
+
+  - task: AzureCLI@2
+    displayName: 'Verify smoke deployment — expect 2/2 Running'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        echo "========== FINAL POD STATUS =========="
+        kubectl get pods -l app=smoke-nginx -o wide
+
+        READY=$(kubectl get deployment smoke-nginx \
+          -o jsonpath='{.status.readyReplicas}')
+        echo "Ready replicas: $READY"
+
+        if [ "$READY" == "2" ]; then
+          echo "PASS: 2/2 pods Running."
+          echo "PASS: AcrPull on kubelet identity verified."
+          echo "PASS: Private ACR pull path verified end to end."
+        else
+          echo "FAIL: Expected 2 ready replicas, got $READY"
+          exit 1
+        fi
+
+  - task: AzureCLI@2
+    displayName: 'Diagnose on failure'
+    condition: failed()
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        echo "========== POD DESCRIBE =========="
+        kubectl describe pods -l app=smoke-nginx
+
+        echo "========== EVENTS =========="
+        kubectl get events \
+          --field-selector reason=Failed \
+          --sort-by='.lastTimestamp' | tail -20
+
+  - task: AzureCLI@2
+    displayName: 'Cleanup — delete smoke deployment'
+    condition: always()
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        kubectl delete deployment smoke-nginx --ignore-not-found=true
+        echo "Cleanup complete."

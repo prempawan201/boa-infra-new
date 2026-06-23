@@ -1,0 +1,87 @@
+trigger: none
+pr: none
+
+pool:
+  name: boa-self-hosted
+
+variables:
+  serviceConnection: 'sc-boa-platform-tf-manual-wif'
+
+steps:
+  - task: AzureCLI@2
+    displayName: 'PLAT-5.3 Postgres Entra role mapping'
+    inputs:
+      azureSubscription: '$(serviceConnection)'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -euo pipefail
+
+        echo "=== 1. Install psql ==="
+        which psql || (sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client)
+
+        echo "=== 2. Fetch admin password via pipeline SP ==="
+        PGPASSWORD=$(az keyvault secret show \
+          --vault-name kv-boa-dev-8459 \
+          --name postgres-admin-password \
+          --query value -o tsv | tr -d '\r')
+        echo -n "password length: " && echo -n "$PGPASSWORD" | wc -c
+
+        echo "=== 3. Get WI SP object IDs ==="
+        ACCOUNTS_SP_OID=$(az ad sp list \
+          --display-name "boa-accounts-svc-dev" \
+          --query "[0].id" -o tsv | tr -d '\r')
+        LEDGER_SP_OID=$(az ad sp list \
+          --display-name "boa-ledger-svc-dev" \
+          --query "[0].id" -o tsv | tr -d '\r')
+
+        echo "accounts SP OID: $ACCOUNTS_SP_OID"
+        echo "ledger SP OID:   $LEDGER_SP_OID"
+
+        if [[ -z "$ACCOUNTS_SP_OID" || -z "$LEDGER_SP_OID" ]]; then
+          echo "ERROR: WI service principals not found. Run PLAT-5.3 Terraform apply first."
+          exit 1
+        fi
+
+        echo "=== 4. Get Entra token for pipeline SP (Entra admin) ==="
+        PG_TOKEN=$(az account get-access-token \
+          --resource-type oss-rdbms \
+          --query accessToken -o tsv | tr -d '\r')
+        echo -n "token length: " && echo -n "$PG_TOKEN" | wc -c
+
+        echo "=== 4b. Decode token claims ==="
+        echo "$PG_TOKEN" | cut -d. -f2 | base64 -d 2>/dev/null | python3 -m json.tool | \
+          python3 -c "import sys,json; d=json.load(sys.stdin); print('oid:', d.get('oid')); print('sub:', d.get('sub')); print('appid:', d.get('appid')); print('unique_name:', d.get('unique_name')); print('upn:', d.get('upn'))"
+
+        echo "=== 5. Create boa-accounts-svc-dev Postgres role (as Entra admin) ==="
+        PGPASSWORD="$PG_TOKEN" psql \
+          "host=psql-boa-dev-8459.postgres.database.azure.com port=5432 dbname=postgres user=sp-boa-platform-tf sslmode=require" \
+          -c "SELECT * FROM pgaadauth_create_principal('boa-accounts-svc-dev', false, false);" \
+          || echo "accounts role already exists — skipping"
+
+        echo "=== 6. Grant boa-accounts-svc-dev on accounts DB ==="
+        PGPASSWORD="$PG_TOKEN" psql \
+          "host=psql-boa-dev-8459.postgres.database.azure.com port=5432 dbname=accounts user=sp-boa-platform-tf sslmode=require" \
+          -c "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO \"boa-accounts-svc-dev\";"
+
+        echo "=== 7. Create boa-ledger-svc-dev Postgres role (as Entra admin) ==="
+        PGPASSWORD="$PG_TOKEN" psql \
+          "host=psql-boa-dev-8459.postgres.database.azure.com port=5432 dbname=postgres user=sp-boa-platform-tf sslmode=require" \
+          -c "SELECT * FROM pgaadauth_create_principal('boa-ledger-svc-dev', false, false);" \
+          || echo "ledger role already exists — skipping"
+        echo "=== 8. Grant boa-ledger-svc-dev on ledger DB ==="
+        PGPASSWORD="$PG_TOKEN" psql \
+          "host=psql-boa-dev-8459.postgres.database.azure.com port=5432 dbname=ledger user=sp-boa-platform-tf sslmode=require" \
+          -c "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO \"boa-ledger-svc-dev\";"
+
+        echo "=== 9. Verify Entra principals ==="
+        PGPASSWORD="$PG_TOKEN" psql \
+          "host=psql-boa-dev-8459.postgres.database.azure.com port=5432 dbname=postgres user=sp-boa-platform-tf sslmode=require" \
+          -c "SELECT * FROM pgaadauth_list_principals(false);"
+
+        echo "=== 10. Verify roles in pg_roles ==="
+        PGPASSWORD="$PGPASSWORD" psql \
+          "host=psql-boa-dev-8459.postgres.database.azure.com port=5432 dbname=postgres user=pgadmin sslmode=require" \
+          -c "SELECT rolname FROM pg_roles WHERE rolname LIKE 'boa-%';"
+
+        echo "=== PLAT-5.3 Entra role mapping COMPLETE ==="

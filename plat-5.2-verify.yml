@@ -1,0 +1,81 @@
+trigger: none
+pr: none
+
+pool:
+  name: boa-self-hosted
+
+variables:
+  serviceConnection: 'sc-boa-platform-tf-manual-wif'
+
+steps:
+  - task: AzureCLI@2
+    displayName: 'PLAT-5.2 Database initialization verification'
+    inputs:
+      azureSubscription: '$(serviceConnection)'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -euo pipefail
+
+        echo "=== 1. Install psql client ==="
+        which psql || (sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client)
+
+        echo "=== 2. Fetch passwords from KV via pipeline SP ==="
+        ADMIN_PW=$(az keyvault secret show \
+          --vault-name kv-boa-dev-8459 \
+          --name postgres-admin-password \
+          --query value -o tsv | tr -d '\r')
+
+        ACCOUNTS_PW=$(az keyvault secret show \
+          --vault-name kv-boa-dev-8459 \
+          --name postgres-accounts-svc-password \
+          --query value -o tsv | tr -d '\r')
+
+        LEDGER_PW=$(az keyvault secret show \
+          --vault-name kv-boa-dev-8459 \
+          --name postgres-ledger-svc-password \
+          --query value -o tsv | tr -d '\r')
+
+        echo -n "admin pw length:    " && echo -n "$ADMIN_PW" | wc -c
+        echo -n "accounts pw length: " && echo -n "$ACCOUNTS_PW" | wc -c
+        echo -n "ledger pw length:   " && echo -n "$LEDGER_PW" | wc -c
+
+        echo "=== 3. Create accounts_svc role ==="
+        PGPASSWORD="$ADMIN_PW" psql \
+          "host=psql-boa-dev-8459.postgres.database.azure.com port=5432 dbname=postgres user=pgadmin sslmode=require" \
+          -c "DO \$\$ BEGIN
+                IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='accounts_svc') THEN
+                  CREATE ROLE accounts_svc LOGIN PASSWORD '$ACCOUNTS_PW';
+                END IF;
+              END \$\$;"
+
+        echo "=== 4. Grant accounts_svc on accounts DB ==="
+        PGPASSWORD="$ADMIN_PW" psql \
+          "host=psql-boa-dev-8459.postgres.database.azure.com port=5432 dbname=accounts user=pgadmin sslmode=require" \
+          -c "GRANT ALL ON SCHEMA public TO accounts_svc;"
+
+        echo "=== 5. Create ledger_svc role ==="
+        PGPASSWORD="$ADMIN_PW" psql \
+          "host=psql-boa-dev-8459.postgres.database.azure.com port=5432 dbname=postgres user=pgadmin sslmode=require" \
+          -c "DO \$\$ BEGIN
+                IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='ledger_svc') THEN
+                  CREATE ROLE ledger_svc LOGIN PASSWORD '$LEDGER_PW';
+                END IF;
+              END \$\$;"
+
+        echo "=== 6. Grant ledger_svc on ledger DB ==="
+        PGPASSWORD="$ADMIN_PW" psql \
+          "host=psql-boa-dev-8459.postgres.database.azure.com port=5432 dbname=ledger user=pgadmin sslmode=require" \
+          -c "GRANT ALL ON SCHEMA public TO ledger_svc;"
+
+        echo "=== 7. Verify databases (expect accounts + ledger) ==="
+        PGPASSWORD="$ADMIN_PW" psql \
+          "host=psql-boa-dev-8459.postgres.database.azure.com port=5432 dbname=postgres user=pgadmin sslmode=require" \
+          -c "\l"
+
+        echo "=== 8. Verify roles (expect accounts_svc + ledger_svc) ==="
+        PGPASSWORD="$ADMIN_PW" psql \
+          "host=psql-boa-dev-8459.postgres.database.azure.com port=5432 dbname=postgres user=pgadmin sslmode=require" \
+          -c "\du"
+
+        echo "=== PLAT-5.2 VERIFICATION COMPLETE ==="

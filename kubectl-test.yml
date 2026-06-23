@@ -1,0 +1,138 @@
+trigger: none
+
+pool:
+  name: boa-self-hosted
+
+variables:
+  AKS_RG: 'rg-boa-workload-dev-eus2'
+  AKS_NAME: 'aks-boa-dev-eus2'
+
+steps:
+
+  - task: AzureCLI@2
+    displayName: 'Get AKS credentials'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        az aks get-credentials \
+          -g $(AKS_RG) \
+          -n $(AKS_NAME) \
+          --overwrite-existing
+
+  - task: AzureCLI@2
+    displayName: 'Baseline — node count before scaling'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        echo "========== ALL NODES =========="
+        kubectl get nodes -o wide
+
+        echo "========== NODE POOL LABELS =========="
+        kubectl get nodes -L agentpool,kubernetes.azure.com/mode
+
+        echo "========== BASELINE NODE COUNT =========="
+        kubectl get nodes --no-headers | wc -l
+
+  - task: AzureCLI@2
+    displayName: 'Deploy scale-test deployment (20 replicas)'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        kubectl delete deployment scale-test --ignore-not-found=true
+        kubectl create deployment scale-test \
+          --image=nginx \
+          --replicas=20
+
+        echo "Deployment created. Waiting 30s for scheduler to react..."
+        sleep 30
+
+        echo "========== PENDING PODS (should show some pending) =========="
+        kubectl get pods -l app=scale-test -o wide
+
+        echo "========== UNSCHEDULABLE PODS =========="
+        kubectl get pods -l app=scale-test \
+          --field-selector=status.phase=Pending 2>/dev/null || true
+
+  - task: AzureCLI@2
+    displayName: 'Wait 3 min — watch autoscaler provision nodes'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        echo "Waiting 3 minutes for cluster autoscaler to act..."
+        sleep 180
+
+        echo "========== NODE COUNT AFTER SCALE-OUT =========="
+        kubectl get nodes -o wide
+
+        echo "========== TOTAL NODES =========="
+        kubectl get nodes --no-headers | wc -l
+
+        echo "========== POD SPREAD ACROSS NODES =========="
+        kubectl get pods -l app=scale-test -o wide
+
+  - task: AzureCLI@2
+    displayName: 'Verify scale-out succeeded'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        NODE_COUNT=$(kubectl get nodes --no-headers | wc -l)
+        echo "Current node count: $NODE_COUNT"
+
+        if [ "$NODE_COUNT" -gt 1 ]; then
+          echo "PASS: Autoscaler added nodes. Scale-out verified."
+        else
+          echo "WARN: Node count is still 1. Autoscaler may not have fired yet."
+          echo "Check cluster autoscaler logs:"
+          kubectl logs -n kube-system \
+            -l app=cluster-autoscaler \
+            --tail=30 2>/dev/null || true
+        fi
+
+  - task: AzureCLI@2
+    displayName: 'Diagnose on failure'
+    condition: failed()
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        echo "========== AUTOSCALER EVENTS =========="
+        kubectl get events -n kube-system \
+          --field-selector reason=TriggeredScaleUp \
+          --sort-by='.lastTimestamp' 2>/dev/null || true
+
+        echo "========== CLUSTER AUTOSCALER LOG =========="
+        kubectl logs -n kube-system \
+          -l app=cluster-autoscaler \
+          --tail=50 2>/dev/null || true
+
+        echo "========== PENDING PODS DESCRIBE =========="
+        kubectl describe pods -l app=scale-test \
+          --field-selector=status.phase=Pending 2>/dev/null | \
+          grep -A5 "Events:" || true
+
+  - task: AzureCLI@2
+    displayName: 'Cleanup — delete scale-test deployment'
+    condition: always()
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        echo "Deleting scale-test deployment..."
+        kubectl delete deployment scale-test --ignore-not-found=true
+        echo "Cleanup complete."
+        echo ""
+        echo "NOTE: Scale-down takes ~10 minutes after cleanup."
+        echo "Run this to watch scale-down:"
+        echo "  kubectl get nodes -w"

@@ -1,0 +1,16 @@
+# Image source — env-specific. Each env has its own ACR + tag.
+# Empty in base so a missing env file fails loudly rather than
+# silently deploying dev images somewhere wrong.
+acrLoginServer: ""
+imageTag: ""
+
+# Same everywhere — moving tags must always re-pull.
+imagePullPolicy: Always
+
+# DB posture — FAIL-CLOSED: base expects managed Postgres.
+inClusterDatabase: false
+
+# JWT via KV-CSI. tenantId shared; vault + CSI identity per env.
+tenantId: "3d61c161-b515-4531-8ac0-34bfcdf6be81"
+keyvaultName: ""
+csiClientId: ""

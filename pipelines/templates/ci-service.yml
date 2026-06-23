@@ -1,0 +1,166 @@
+parameters:
+  - name: serviceName
+    type: string
+  - name: dockerfilePath
+    type: string
+    default: 'Dockerfile'
+  - name: buildContext
+    type: string
+    default: '.'
+  - name: acrName
+    type: string
+    default: 'acrbankofanthos8459'
+  - name: acrLoginServer
+    type: string
+    default: 'acrbankofanthos8459.azurecr.io'
+  - name: dockerRegistryServiceConnection
+    type: string
+    default: 'sc-boa-acr-dev'
+  - name: envTag
+    type: string
+    default: 'dev'
+  - name: failOnVuln
+    type: string
+    default: '0'
+  - name: runSonar
+    type: boolean
+    default: false
+  - name: sonarServiceConnection
+    type: string
+    default: ''
+  - name: sonarProjectKey
+    type: string
+    default: ''
+
+steps:
+  - task: Docker@2
+    displayName: 'Build ${{ parameters.serviceName }}:$(Build.BuildId)'
+    inputs:
+      containerRegistry: '${{ parameters.dockerRegistryServiceConnection }}'
+      repository: '${{ parameters.serviceName }}'
+      command: build
+      Dockerfile: '${{ parameters.dockerfilePath }}'
+      buildContext: '${{ parameters.buildContext }}'
+      tags: |
+        $(Build.BuildId)
+        ${{ parameters.envTag }}
+      addPipelineData: true
+      addBaseImageData: true
+
+  - task: Trivy@1
+    displayName: 'Trivy scan ${{ parameters.serviceName }}:$(Build.BuildId)'
+    inputs:
+      version: 'latest'
+      image: '${{ parameters.acrLoginServer }}/${{ parameters.serviceName }}:$(Build.BuildId)'
+      severities: 'HIGH,CRITICAL'
+      ignoreUnfixed: true
+      exitCode: ${{ parameters.failOnVuln }}
+
+  - ${{ if eq(parameters.runSonar, true) }}:
+    - task: SonarQubePrepare@6
+      displayName: 'SonarQube — Prepare'
+      inputs:
+        SonarQube: '${{ parameters.sonarServiceConnection }}'
+        scannerMode: CLI
+        configMode: manual
+        cliProjectKey: '${{ parameters.sonarProjectKey }}'
+        cliProjectName: '${{ parameters.serviceName }}'
+    - task: SonarQubeAnalyze@6
+      displayName: 'SonarQube — Analyze'
+    - task: SonarQubePublish@6
+      displayName: 'SonarQube — Quality gate'
+      inputs:
+        pollingTimeoutSec: '300'
+
+  - task: Docker@2
+    displayName: 'Push ${{ parameters.serviceName }}:$(Build.BuildId) and :${{ parameters.envTag }}'
+    inputs:
+      containerRegistry: '${{ parameters.dockerRegistryServiceConnection }}'
+      repository: '${{ parameters.serviceName }}'
+      command: push
+      tags: |
+        $(Build.BuildId)
+        ${{ parameters.envTag }}
+
+# parameters:
+#   - name: serviceName
+#     type: string
+#   - name: dockerfilePath
+#     type: string
+#   - name: buildContext
+#     type: string
+#     default: '.'
+#   - name: acrName
+#     type: string
+#   - name: acrLoginServer
+#     type: string
+#   - name: azureSubscription
+#     type: string
+#   - name: failOnVuln
+#     type: string # use string '0'/'1' instead of boolean for better YAML compatibility in Azure DevOps parameters
+#     default: '0' # '0' = don't fail build on vuln (just report in logs), '1' = fail build on vuln
+#   - name: runSonar
+#     type: boolean
+#     default: false
+#   - name: sonarServiceConnection
+#     type: string
+#     default: ''
+#   - name: sonarProjectKey
+#     type: string
+#     default: ''
+
+# steps:
+#   # Step 1 — Build only
+#   - task: Docker@2
+#     displayName: 'Build ${{ parameters.serviceName }}:$(Build.BuildId)'
+#     inputs:
+#       command: build
+#       repository: '${{ parameters.acrLoginServer }}/${{ parameters.serviceName }}'
+#       dockerfile: '${{ parameters.dockerfilePath }}'
+#       buildContext: '${{ parameters.buildContext }}'
+#       tags: '$(Build.BuildId)'
+#       arguments: >-
+#         --label org.opencontainers.image.revision=$(Build.SourceVersion)
+#         --label org.opencontainers.image.source=$(Build.Repository.Uri)
+
+#   # Step 2 — Trivy scan via marketplace task (pre-push, shift-left)
+#   - task: Trivy@1
+#     displayName: 'Trivy scan ${{ parameters.serviceName }}:$(Build.BuildId)'
+#     inputs:
+#       version: 'latest'
+#       image: '${{ parameters.acrLoginServer }}/${{ parameters.serviceName }}:$(Build.BuildId)'
+#       severities: 'HIGH,CRITICAL'
+#       ignoreUnfixed: true
+#       exitCode: ${{ parameters.failOnVuln }}
+
+#   # Step 3 — SonarQube (real implementation, gated by runSonar flag)
+#   # runSonar=false in dev until PLAT-12 provisions the SonarQube server
+#   - ${{ if eq(parameters.runSonar, true) }}:
+#     - task: SonarQubePrepare@6
+#       displayName: 'SonarQube — Prepare analysis'
+#       inputs:
+#         SonarQube: '${{ parameters.sonarServiceConnection }}'
+#         scannerMode: CLI
+#         configMode: manual
+#         cliProjectKey: '${{ parameters.sonarProjectKey }}'
+#         cliProjectName: '${{ parameters.serviceName }}'
+
+#     - task: SonarQubeAnalyze@6
+#       displayName: 'SonarQube — Run analysis'
+
+#     - task: SonarQubePublish@6
+#       displayName: 'SonarQube — Publish quality gate result'
+#       inputs:
+#         pollingTimeoutSec: '300'
+
+#   # Step 4 — Push via WIF (login + push in same AzureCLI@2 context)
+#   - task: AzureCLI@2
+#     displayName: 'Push ${{ parameters.serviceName }}:$(Build.BuildId) to ACR (WIF)'
+#     inputs:
+#       azureSubscription: '${{ parameters.azureSubscription }}'
+#       scriptType: bash
+#       scriptLocation: inlineScript
+#       inlineScript: |
+#         set -euo pipefail
+#         az acr login --name '${{ parameters.acrName }}'
+#         docker push '${{ parameters.acrLoginServer }}/${{ parameters.serviceName }}:$(Build.BuildId)'

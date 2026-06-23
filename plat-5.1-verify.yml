@@ -1,0 +1,57 @@
+trigger: none
+pr: none
+
+pool:
+  name: boa-self-hosted
+
+variables:
+  serviceConnection: 'sc-boa-platform-tf-manual-wif'
+
+steps:
+  - task: AzureCLI@2
+    displayName: 'PLAT-5.1 Postgres verification'
+    inputs:
+      azureSubscription: '$(serviceConnection)'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -euo pipefail
+
+        echo "=== 1. Server state ==="
+        az postgres flexible-server show \
+          -g rg-boa-workload-dev-eus2 -n psql-boa-dev-8459 \
+          --query "{name:name, state:state, fqdn:fullyQualifiedDomainName, sku:sku.name}" -o table
+
+        echo "=== 2. Admin password in KV ==="
+        az keyvault secret list --vault-name kv-boa-dev-8459 --query "[].name" -o table
+
+        echo "=== 3. DNS resolves to private IP (10.10.4.x = VNet injection working) ==="
+        nslookup psql-boa-dev-8459.postgres.database.azure.com || true
+
+        echo "=== 4. Diagnostic setting wired ==="
+        PSQL_ID=$(az postgres flexible-server show -g rg-boa-workload-dev-eus2 -n psql-boa-dev-8459 --query id -o tsv | tr -d '\r')
+        az monitor diagnostic-settings list --resource "$PSQL_ID" -o table
+
+        echo "=== 5. connection_throttle.enable took ==="
+        az postgres flexible-server parameter show \
+          --server-name psql-boa-dev-8459 \
+          --resource-group rg-boa-workload-dev-eus2 \
+          --name connection_throttle.enable \
+          --query value -o tsv | tr -d '\r'
+
+        echo "=== 6. psql connect (admin password via VM managed identity) ==="
+        which psql || (sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client)
+
+        ACCESS_TOKEN=$(curl -s \
+          'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fvault.azure.net' \
+          -H Metadata:true | jq -r '.access_token' | tr -d '\r')
+
+        PGPASSWORD=$(curl -s \
+          "https://kv-boa-dev-8459.vault.azure.net/secrets/postgres-admin-password?api-version=7.4" \
+          -H "Authorization: Bearer $ACCESS_TOKEN" | jq -r '.value' | tr -d '\r')
+
+        PGPASSWORD="$PGPASSWORD" psql \
+          -h psql-boa-dev-8459.postgres.database.azure.com \
+          -U pgadmin -d postgres -c "\l"
+
+        echo "=== PLAT-5.1 VERIFICATION COMPLETE ==="

@@ -1,0 +1,118 @@
+trigger: none
+
+pool:
+  name: boa-self-hosted
+
+variables:
+  AKS_RG: 'rg-boa-workload-dev-eus2'
+  AKS_NAME: 'aks-boa-dev-eus2'
+  ACR_NAME: 'acrbankofanthos8459'
+
+steps:
+
+  - task: AzureCLI@2
+    displayName: 'Verify ACR attachment state'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        echo "========== AKS ACR INTEGRATIONS =========="
+        az aks show \
+          -g $(AKS_RG) \
+          -n $(AKS_NAME) \
+          --query "servicePrincipalProfile" -o json
+
+        echo "========== KUBELET IDENTITY =========="
+        az aks show \
+          -g $(AKS_RG) \
+          -n $(AKS_NAME) \
+          --query "identityProfile" -o json
+
+        echo "========== ACRPULL ROLE ASSIGNMENTS ON ACR =========="
+        KUBELET_OID=$(az aks show \
+          -g $(AKS_RG) \
+          -n $(AKS_NAME) \
+          --query "identityProfile.kubeletidentity.objectId" \
+          -o tsv | tr -d '\r')
+        echo "Kubelet OID: [$KUBELET_OID]"
+
+        ACR_ID=$(az acr show \
+          -n $(ACR_NAME) \
+          --query id -o tsv | tr -d '\r')
+        echo "ACR ID: [$ACR_ID]"
+
+        az role assignment list \
+          --scope "$ACR_ID" \
+          --query "[].{principal:principalId, role:roleDefinitionName}" \
+          -o table
+
+  - task: AzureCLI@2
+    displayName: 'Force attach ACR now'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        echo "Running attach-acr..."
+        az aks update \
+          -g $(AKS_RG) \
+          -n $(AKS_NAME) \
+          --attach-acr $(ACR_NAME)
+        echo "Return code: $?"
+
+        echo "========== VERIFYING ATTACHMENT =========="
+        az aks show \
+          -g $(AKS_RG) \
+          -n $(AKS_NAME) \
+          --query "identityProfile.kubeletidentity.objectId" \
+          -o tsv
+
+  - task: AzureCLI@2
+    displayName: 'Test pull from inside cluster'
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        az aks get-credentials \
+          -g $(AKS_RG) \
+          -n $(AKS_NAME) \
+          --overwrite-existing
+
+        kubectl delete pod pull-test --ignore-not-found=true
+        sleep 5
+
+        kubectl apply -f - <<EOF
+        apiVersion: v1
+        kind: Pod
+        metadata:
+          name: pull-test
+          namespace: default
+        spec:
+          nodeSelector:
+            agentpool: workload
+          containers:
+            - name: nginx
+              image: $(ACR_NAME).azurecr.io/test-nginx:smoke
+          restartPolicy: Never
+        EOF
+
+        echo "Waiting 60s..."
+        sleep 60
+
+        echo "========== POD STATUS =========="
+        kubectl get pod pull-test -o wide
+
+        echo "========== EVENTS =========="
+        kubectl describe pod pull-test | grep -A 10 "Events:"
+
+  - task: AzureCLI@2
+    displayName: 'Cleanup'
+    condition: always()
+    inputs:
+      azureSubscription: sc-boa-platform-tf-manual-wif
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        kubectl delete pod pull-test --ignore-not-found=true

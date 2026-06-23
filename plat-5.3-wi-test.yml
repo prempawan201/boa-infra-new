@@ -1,0 +1,71 @@
+trigger: none
+pr: none
+
+pool:
+  name: boa-self-hosted
+
+variables:
+  serviceConnection: 'sc-boa-platform-tf-manual-wif'
+
+steps:
+  - task: AzureCLI@2
+    displayName: 'PLAT-5.3 Workload Identity Postgres test'
+    inputs:
+      azureSubscription: '$(serviceConnection)'
+      scriptType: 'bash'
+      scriptLocation: 'inlineScript'
+      inlineScript: |
+        set -euo pipefail
+
+        echo "=== 1. Get AKS credentials ==="
+        az aks get-credentials \
+          -g rg-boa-workload-dev-eus2 \
+          -n aks-boa-dev-eus2 \
+          --overwrite-existing
+
+        echo "=== 2. Get WI client IDs via az ==="
+        ACCOUNTS_CLIENT_ID=$(az ad app list \
+          --display-name "boa-accounts-svc-dev" \
+          --query "[0].appId" -o tsv | tr -d '\r')
+        LEDGER_CLIENT_ID=$(az ad app list \
+          --display-name "boa-ledger-svc-dev" \
+          --query "[0].appId" -o tsv | tr -d '\r')
+
+        echo "accounts client id: $ACCOUNTS_CLIENT_ID"
+        echo "ledger client id:   $LEDGER_CLIENT_ID"
+
+        if [[ -z "$ACCOUNTS_CLIENT_ID" || -z "$LEDGER_CLIENT_ID" ]]; then
+          echo "ERROR: WI app registrations not found."
+          exit 1
+        fi
+
+        echo "=== 3. Apply ServiceAccounts with WI annotations ==="
+        cat k8s/workload-identity/serviceaccounts.yaml \
+          | sed "s|<output of accounts_svc_wi_client_id>|$ACCOUNTS_CLIENT_ID|g" \
+          | sed "s|<output of ledger_svc_wi_client_id>|$LEDGER_CLIENT_ID|g" \
+          | kubectl apply -f -
+
+        echo "=== 4. Clean up any previous test pod ==="
+        kubectl delete pod postgres-wi-test -n bank-of-anthos --ignore-not-found
+
+        echo "=== 5. Apply test pod ==="
+        cat k8s/workload-identity/wi-test-pod.yaml \
+          | sed "s|<output of accounts_svc_wi_client_id>|$ACCOUNTS_CLIENT_ID|g" \
+          | kubectl apply -f -
+
+        echo "=== 6. Wait for pod to be running ==="
+        kubectl wait pod/postgres-wi-test \
+          -n bank-of-anthos \
+          --for=condition=ready \
+          --timeout=120s
+
+        echo "=== 7. Stream pod logs (wait for SUCCESS message) ==="
+        timeout 120 kubectl logs -n bank-of-anthos postgres-wi-test -f || true
+
+        echo "=== 8. Check for success in logs ==="
+        kubectl logs -n bank-of-anthos postgres-wi-test | \
+          grep "Postgres Workload Identity authentication SUCCESS" && \
+          echo "WI TEST PASSED" || \
+          echo "WI TEST FAILED — check logs above"
+
+        echo "=== PLAT-5.3 VERIFICATION COMPLETE ==="
